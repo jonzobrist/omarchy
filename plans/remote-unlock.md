@@ -14,7 +14,7 @@ A working wired Limine installation exposed two pitfalls. An adapter called eno1
 
 ## Delivery
 
-1. Ship the shared wizard and CLI on a feature branch. Detect hand-built configurations without adopting them. Support a passphrase-unlocked LUKS root with the BusyBox encrypt hook, a wired adapter, reserved DHCP or static IPv4, and one explicitly enrolled Ed25519 client. Show status, export client settings, verify inputs and disable. Keep the first version experimental pending full installation and hardware tests.
+1. Ship the shared wizard and CLI on a feature branch. Detect hand-built configurations without adopting them. Support a passphrase-unlocked LUKS root with the BusyBox encrypt hook, a wired adapter, reserved DHCP or static IPv4, and one explicitly enrolled Ed25519 client. Show status, export client settings, verify inputs and disable. Keep the first version experimental pending hardware tests.
 2. Exercise both boot loaders on disposable encrypted guests. Test on physical hardware with local recovery available. Record the results and screenshots for a focused core PR. Avoid publishing addresses, real keys or passphrase input.
 3. Add key management, network changes and explicit rotation with verified replacement pins. Offer guided adoption of manual setups only after comparing their effective hooks, keys and boot entries. Coordinate with Disk Lock before supporting TPM-backed roots. Evaluate Wi-Fi separately because it would put additional credentials in early boot.
 4. Reuse the command in Server provisioning once the boot path is proven. Keep the installer independent of the desktop menu and give administrators a way to capture the public client record before reboot.
@@ -58,4 +58,19 @@ The clients also exercised a rejected Ed25519 key, a wrong disk passphrase, retr
 
 **Session cleanup.** With mkinitcpio-tinyssh 0.0.5-2, leave an authenticated SSH prompt waiting and unlock locally. The packaged hook tries to unmount a busy devpts and stops only the listener. The managed runtime hook now binds only the expected address, stops the listener, closes remaining TinySSH sessions and then unmounts devpts. The graphical keyboard test on Limine closed three waiting sessions. The focused shell test exercises an open connection in private network and PID namespaces.
 
-**Remaining checks.** With the console prompt, mkinitcpio-utils 0.0.6-1 sometimes returned SSH status 1 after a successful unlock. Its restricted shell ends with a command to stop Plymouth, which may already be gone. Verify startup independently before using exit status for automation. Still to test are package-driven installation and kernel updates on a full Omarchy system, Secure Boot, physical Ethernet and recovery through a real jump host.
+## Full Omarchy installation, 2026-12-24
+
+Used a disposable overlay on the checksum-verified Omarchy 4.6.2 x86 desktop image from the project's CI workflow. Bootstrapped with the published kernel and initrd, enrolled a temporary LUKS passphrase and disabled Passwordless Login. All unlock tests then booted from the guest's EFI partition through OVMF and systemd-boot 262.2. The branch commands and English catalog were staged in the VM. The actual package helper installed the signed Arch dependencies from the guest's local cache, and Omarchy rebuilt and published its own boot images.
+
+**Exit status.** Reproduced SSH status 1 after a successful console unlock. The restricted shell in mkinitcpio-utils 0.0.6-1 returned the status of stopping Plymouth and could also report success when cryptsetup exhausted its attempts. A final build hook now installs a restricted shell in the image that returns the cryptsetup result independently of cleanup. An SSH success means the drive opened. Check the running system separately for boot completion.
+
+| Test | Observed result |
+| --- | --- |
+| Static IPv4, console prompt, three wrong passphrases | SSH returned 2. The disk stayed locked and accepted a new connection. |
+| Reconnect, one wrong passphrase followed by the right one | SSH returned 0 and Hyprland started. |
+| Upgrade linux-omarchy from 7.3.10-5 to 7.3.10-6 with pacman | The new graphical boot accepted the original pin and returned 0. The desktop ran the upgraded kernel. |
+| Keyboard unlock with an SSH command request waiting at the prompt | The command did not run. SSH disconnected with 255 and the desktop started. |
+| Disable and reboot | The active image contained the local encrypt hook and no TinySSH keys or restricted shell. Only local unlock was available. |
+| Re-enable through the terminal wizard with DHCP | The new pin authenticated the boot server, SSH returned 0 and the desktop started with no failed system units. |
+
+After unlock, the guest mounted its Btrfs root through LUKS2. Only OpenSSH listened on port 22 and the boot alias rejected its identity. Still to test are a full Limine installation, Secure Boot, physical Ethernet and a real jump host.

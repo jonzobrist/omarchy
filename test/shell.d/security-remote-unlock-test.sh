@@ -99,6 +99,32 @@ source /etc/initcpio/hooks/omarchy-unlock-network
 run_hook
 [[ $ip == ":::::eth0:dhcp" && -n $netconf_timeout ]]
 
+# Build over the executable supplied by encryptssh and exercise its
+# replacement with BusyBox. There is no Plymouth on a console-only boot.
+bwrap --ro-bind /usr /usr --symlink usr/lib /lib64 --symlink usr/lib /lib \
+  --ro-bind /etc/initcpio/install/omarchy-unlock-shell /hook --dev /dev --proc /proc \
+  --chdir / /usr/bin/bash -eu <<'TEST'
+mkdir /bin
+ln -s /usr/lib/initcpio/busybox /bin/sh
+install -m755 /usr/share/mkinitcpio-utils/utils/shells/cryptsetup_shell /bin/cryptsetup_shell
+source /hook
+BUILDROOT=/ build
+[[ -s /bin/cryptsetup_shell && -x /bin/cryptsetup_shell ]]
+echo /dev/vda2 > /.cryptdev
+echo root > /.cryptname
+echo --allow-discards > /.cryptargs
+printf '#!/bin/sh\nexit "$RESULT"\n' > /bin/cryptsetup
+ln -s /usr/bin/false /bin/killall
+chmod +x /bin/cryptsetup
+export PATH=/bin
+status=0
+RESULT=2 /bin/cryptsetup_shell || status=$?
+(( status == 2 ))
+[[ ! -e /.done ]]
+RESULT=0 /bin/cryptsetup_shell
+[[ -e /.done ]]
+TEST
+
 # The private network and PID namespaces keep both the listener and
 # killall inside this test. Leave a connection open as local unlock wins.
 (
@@ -138,13 +164,15 @@ mv /etc/retired /etc/tinyssh/sshkeydir
 "$host" disable
 "$host" check
 
-# A pre-cleanup installation has no claim on a local TinySSH hook.
+# Older installations have no claim on hooks they did not install.
 mv /sys/class/net/eth0 /sys/class/net/eno1
 "${enable[@]}"
-sed -i '\|  /etc/initcpio/hooks/tinyssh$|d' /var/lib/omarchy/remote-unlock/inputs
+sed -i '\|  /etc/initcpio/hooks/tinyssh$|d; \|  /etc/initcpio/install/omarchy-unlock-shell$|d' /var/lib/omarchy/remote-unlock/inputs
 echo local > /etc/initcpio/hooks/tinyssh
+echo local > /etc/initcpio/install/omarchy-unlock-shell
 if "$host" verify; then exit 1; fi
 "$host" disable
 [[ $(</etc/initcpio/hooks/tinyssh) == "local" ]]
+[[ $(</etc/initcpio/install/omarchy-unlock-shell) == "local" ]]
 EOF
 pass "remote unlock follows the boot NIC, closes active sessions and restores managed files safely"

@@ -12,11 +12,12 @@ hook=omarchy-unlock-network
 install_hook=/etc/initcpio/install/$hook
 runtime_hook=/etc/initcpio/hooks/$hook
 ssh_hook=/etc/initcpio/hooks/tinyssh
+shell_hook=/etc/initcpio/install/omarchy-unlock-shell
 conf=/etc/mkinitcpio.conf.d/zz-omarchy-remote-unlock.conf
 keys=/etc/tinyssh/sshkeydir
 clients=/etc/tinyssh/root_key
 state=/var/lib/omarchy/remote-unlock
-files=("$install_hook" "$runtime_hook" "$ssh_hook" "$clients" "$keys/.ed25519.sk" "$keys/ed25519.pk" "$conf")
+files=("$install_hook" "$runtime_hook" "$ssh_hook" "$shell_hook" "$clients" "$keys/.ed25519.sk" "$keys/ed25519.pk" "$conf")
 
 fail() {
   echo "$*" >&2
@@ -73,7 +74,7 @@ check_new() {
   local before=${current%% encrypt *} after=${current#* encrypt }
   [[ $current == *" encrypt "* && " $before " == *" udev "* && " $after " == *" filesystems "* &&
     " $after " != *" encrypt "* ]] || fail "Expected BusyBox udev, a single encrypt hook and filesystems in that order."
-  for hook_name in systemd sd-encrypt tinyssh net netconf dropbear encryptssh "$hook"; do
+  for hook_name in systemd sd-encrypt tinyssh net netconf dropbear encryptssh "$hook" omarchy-unlock-shell; do
     [[ $current != *" $hook_name "* ]] || fail "Incompatible hook $hook_name."
   done
 }
@@ -102,7 +103,8 @@ verify_inputs() {
   done
   local current
   current=$(hooks) || fail "Could not load the initramfs configuration."
-  [[ $current == *" $hook netconf tinyssh encryptssh "* ]] || fail "Remote unlock hooks are missing."
+  [[ $current == *" $hook netconf tinyssh encryptssh omarchy-unlock-shell "* ]] ||
+    fail "Remote unlock hooks are missing or outdated. Disable and set up again, then verify the new boot key on each client."
   boot_key >/dev/null
 }
 
@@ -167,7 +169,31 @@ run_cleanuphook() {
 }
 EOF
   } > "$ssh_hook"
-  chmod 755 "$runtime_hook" "$install_hook" "$ssh_hook"
+
+  # encryptssh sets root's shell to /bin/cryptsetup_shell. Replace that
+  # file in the image only. The packaged shell reports the last killall
+  # status on success and can return zero on an exhausted passphrase prompt.
+  cat > "$shell_hook" <<'EOF'
+#!/bin/bash
+build() {
+  # add_file compares existing files first, consuming a heredoc on stdin.
+  install -m755 /dev/stdin "${BUILDROOT:?}/bin/cryptsetup_shell" <<'SHELL'
+#!/bin/sh
+set -f
+read -r device < /.cryptdev || exit 1
+read -r name < /.cryptname || exit 1
+read -r options < /.cryptargs || exit 1
+
+# encryptssh writes a space-separated list of cryptsetup options.
+cryptsetup open --type luks "$device" "$name" $options || exit $?
+: > /.done
+killall -q cryptsetup
+killall -q plymouth
+exit 0
+SHELL
+}
+EOF
+  chmod 755 "$runtime_hook" "$install_hook" "$ssh_hook" "$shell_hook"
 
   cat > "$conf" <<'EOF'
 # The packaged hook imports OpenSSH's key if the directory disappears,
@@ -196,10 +222,10 @@ _unlock_count=0
 for _unlock_hook in "${HOOKS[@]}"; do
   case $_unlock_hook in
     encrypt)
-      _unlock_hooks+=(omarchy-unlock-network netconf tinyssh encryptssh)
+      _unlock_hooks+=(omarchy-unlock-network netconf tinyssh encryptssh omarchy-unlock-shell)
       ((_unlock_count += 1))
       ;;
-    systemd | sd-encrypt | netconf | tinyssh | dropbear | encryptssh)
+    systemd | sd-encrypt | netconf | tinyssh | dropbear | encryptssh | omarchy-unlock-shell)
       echo "Incompatible remote unlock hook $_unlock_hook" >&2
       return 1
       ;;
@@ -305,10 +331,13 @@ disable() {
   mv "$conf" "$state/disabled"
   omarchy-boot-rebuild
   trap - EXIT
-  # Earlier installations did not own the TinySSH runtime hook.
-  if grep -Fq "  $ssh_hook" "$state/inputs"; then
-    rm -f "$ssh_hook"
-  fi
+  # Earlier installations did not own all of these hooks.
+  local path
+  for path in "$ssh_hook" "$shell_hook"; do
+    if grep -Fq "  $path" "$state/inputs"; then
+      rm -f "$path"
+    fi
+  done
   rm -f "$state/disabled" "$state/inputs" "$state/address" "$install_hook" "$runtime_hook" "$clients" "$keys/ed25519.pk" "$keys/.ed25519.sk"
   rmdir "$keys" "$state"
   echo "Remote unlock disabled. Older snapshots may retain their own keys."
