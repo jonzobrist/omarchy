@@ -1,0 +1,220 @@
+#!/bin/bash
+
+# omarchy:summary=Set up remote drive unlock at boot or connect to another computer
+# omarchy:args=[--status|--verify|--client-config|--import|--disable]
+# omarchy:examples=omarchy security remote unlock | omarchy security remote unlock --client-config
+
+set -euo pipefail
+umask 077
+
+helper=$(dirname "$(readlink -e "${BASH_SOURCE[0]}")")/omarchy-security-remote-unlock-host
+state=/var/lib/omarchy/remote-unlock
+
+fail() {
+  echo "$*" >&2
+  exit 1
+}
+
+status() {
+  if [[ -f $state/address ]]; then
+    omarchy-i18n remoteUnlock.configured "$(<"$state/address")"
+  elif [[ -e $state ]]; then
+    omarchy-i18n remoteUnlock.incomplete
+  elif [[ -e /etc/tinyssh/root_key || -d /etc/tinyssh/sshkeydir ]]; then
+    omarchy-i18n remoteUnlock.external
+  else
+    omarchy-i18n remoteUnlock.off
+  fi
+  echo
+}
+
+# The one-line record is data, never a shell command or imported SSH syntax.
+client_config() {
+  local name address key cmdline
+  name=$(hostname -s)
+  if [[ -f $state/address ]]; then
+    address=$(<"$state/address")
+  else
+    # Allow a pre-existing TinySSH installation to export its public pin
+    # without taking ownership of the machine's boot configuration.
+    cmdline=" $(</proc/cmdline) "
+    [[ -s /etc/tinyssh/root_key && $cmdline =~ [[:space:]]ip=([0-9.]+): ]] ||
+      fail "No managed address or static TinySSH boot configuration found."
+    address=${BASH_REMATCH[1]}
+  fi
+  key=$("$helper" key)
+  printf '%s-unlock %s %s\n' "$name" "$address" "$key"
+}
+
+setup_host() {
+  local path dev current gateway mode dhcp address key blob type fingerprint
+  local -a devices=()
+  sudo "$helper" check
+  for path in /sys/class/net/*; do
+    if [[ -e $path/device && ! -d $path/wireless && $(<"$path/type") == "1" && $(<"$path/addr_assign_type") == "0" ]]; then
+      devices+=("${path##*/}")
+    fi
+  done
+  (( ${#devices[@]} )) || fail "No wired adapter with a permanent MAC address found."
+  dev=$(gum choose --header "$(omarchy-i18n remoteUnlock.adapter)" "${devices[@]}") || exit 130
+  current=$(ip -o -4 address show dev "$dev" scope global | awk 'NR==1 {print $4}')
+  dhcp=$(omarchy-i18n remoteUnlock.dhcp)
+  mode=$(gum choose "$dhcp" "$(omarchy-i18n remoteUnlock.static)" --header "$(omarchy-i18n remoteUnlock.network)") || exit 130
+  if [[ $mode == "$dhcp" ]]; then
+    address=$(gum input --header "$(omarchy-i18n remoteUnlock.reservation)" --value "${current%/*}") || exit 130
+    [[ $address != */* ]] || fail "Enter the reserved IPv4 address without a prefix."
+    gateway=""
+  else
+    address=$(gum input --header "$(omarchy-i18n remoteUnlock.address)" --value "$current") || exit 130
+    [[ $address == */* ]] || fail "Include the network prefix, for example 192.0.2.10/24."
+    gateway=$(ip -4 route show default dev "$dev" | awk '$2=="via" {print $3; exit}')
+    gateway=$(gum input --header "$(omarchy-i18n remoteUnlock.gateway)" --value "$gateway") || exit 130
+  fi
+  key=$(gum input --header "$(omarchy-i18n remoteUnlock.clientKey)" --placeholder "ssh-ed25519 AAAA...") || exit 130
+  read -r type blob _ <<< "$key"
+  [[ $type == "ssh-ed25519" && $blob =~ ^[A-Za-z0-9+/]{68}$ ]] || fail "Expected an Ed25519 public key."
+  fingerprint=$(ssh-keygen -lf /dev/stdin <<< "$type $blob") || exit 1
+  printf '%s · %s · %s\n%s\n\n' "$dev" "$mode" "$address" "$fingerprint"
+  omarchy-i18n remoteUnlock.warning
+  echo
+  gum confirm --default=false "$(omarchy-i18n remoteUnlock.enable)" || exit 130
+  sudo "$helper" enable "$dev" "$address" "$gateway" "$type $blob"
+  show_config
+}
+
+show_config() {
+  local record name address type blob
+  record=$(client_config)
+  read -r name address type blob <<< "$record"
+  omarchy-i18n remoteUnlock.transfer
+  printf '\n\n%s\n\n' "$record"
+  ssh-keygen -lf /dev/stdin <<< "$type $blob"
+}
+
+import_config() {
+  local record name address type blob jump fingerprint
+  record=$(gum input --char-limit 512 --header "$(omarchy-i18n remoteUnlock.paste)") || exit 130
+  [[ $record =~ ^([A-Za-z0-9][A-Za-z0-9.-]*-unlock)[[:blank:]]+([0-9.]+)[[:blank:]]+ssh-ed25519[[:blank:]]+([A-Za-z0-9+/]{68})$ ]] ||
+    fail "Expected a single public record from --client-config."
+  read -r name address type blob <<< "$record"
+  python3 -I -c 'import ipaddress,sys; ipaddress.IPv4Address(sys.argv[1])' "$address" 2>/dev/null ||
+    fail "Invalid boot address."
+  fingerprint=$(ssh-keygen -lf /dev/stdin <<< "$type $blob") || exit 1
+  jump=$(gum input --header "$(omarchy-i18n remoteUnlock.jump)") || exit 130
+  [[ -z $jump || $jump =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]*$ && $jump != "$name" ]] ||
+    fail "Use a different, already trusted SSH host alias for the jump host."
+  printf '%s · %s\n%s\n' "$name" "$address" "$fingerprint"
+  gum confirm --default=false "$(omarchy-i18n remoteUnlock.confirm)" || exit 130
+  save_client "$name" "$address" "$jump" "$type $blob"
+  printf 'ssh %s\n' "$name"
+}
+
+save_client() {
+  local name=$1 address=$2 jump=$3 key=$4
+  local dir=$HOME/.ssh config pins path
+  mkdir -p -m 700 "$dir"
+  exec 9<"$dir"
+  flock -n 9 || fail "Another client import is running."
+  config=$(realpath -m "$dir/config")
+  pins=$(realpath -m "$dir/known_hosts_unlock")
+  [[ $config != "$pins" ]] || fail "The SSH configuration and pin file must be separate."
+  for path in "$config" "$pins"; do
+    [[ ! -e $path || -f $path && -O $path && -r $path ]] || fail "Cannot safely edit $path."
+  done
+  if [[ -f $config ]] && awk -v alias="$name" '
+    { sub(/^[[:blank:]]+/, ""); gsub(/"/, "") }
+    tolower($1) == "host" {
+      for (i = 2; i <= NF; i++) if (tolower($i) == tolower(alias)) found = 1
+    }
+    END { exit !found }
+  ' FS='[[:blank:]=]+' "$config"; then
+    fail "An SSH entry already exists for $name. Check it before making changes."
+  fi
+  if [[ -s $pins ]] && ssh-keygen -F "$name" -f "$pins" >/dev/null; then
+    fail "Already pinned $name. Verify any key change on the host."
+  fi
+
+  # Place the specific settings before Host * defaults. Restore global
+  # scope for any options preceding the user's first Host block.
+  local tmp backup
+  tmp=$(mktemp "$config.XXXXXX")
+  {
+    printf 'Host %s\n  HostName %s\n  User root\n  HostKeyAlias %s\n' "$name" "$address" "$name"
+    if [[ -n $jump ]]; then
+      printf '  ProxyJump %s\n' "$jump"
+    fi
+    cat <<'EOF'
+  UserKnownHostsFile ~/.ssh/known_hosts_unlock
+  HostKeyAlgorithms ssh-ed25519
+  StrictHostKeyChecking yes
+  UpdateHostKeys no
+  ForwardAgent no
+  ControlPath none
+  ClearAllForwardings yes
+
+EOF
+    if [[ -s $config ]]; then
+      printf 'Host *\n'
+      cat "$config"
+    fi
+  } > "$tmp"
+  if ! ssh -G -F "$tmp" "$name" </dev/null >/dev/null 2>&1; then
+    rm -f "$tmp"
+    fail "OpenSSH rejected the combined configuration."
+  fi
+  if [[ -s $config ]]; then
+    backup=$(mktemp "$dir/config.before-unlock.XXXXXX")
+    cat "$config" > "$backup"
+    echo "SSH configuration backup at $backup"
+  fi
+  if [[ -s $pins ]]; then
+    printf '\n' >> "$pins"
+  fi
+  printf '%s %s\n' "$name" "$key" >> "$pins"
+  mv -fT -- "$tmp" "$config"
+}
+
+disable() {
+  gum confirm --default=false "$(omarchy-i18n remoteUnlock.remove)" || exit 130
+  sudo "$helper" disable
+}
+
+wizard() {
+  local setup connect show verify remove choice
+  local -a options=()
+  setup=$(omarchy-i18n remoteUnlock.setup)
+  connect=$(omarchy-i18n remoteUnlock.connect)
+  show=$(omarchy-i18n remoteUnlock.show)
+  verify=$(omarchy-i18n remoteUnlock.verify)
+  remove=$(omarchy-i18n remoteUnlock.remove)
+  if [[ -f $state/address ]]; then
+    options+=("$show" "$verify" "$remove")
+  elif [[ -s /etc/tinyssh/root_key ]]; then
+    options+=("$show")
+  else
+    options+=("$setup")
+  fi
+  choice=$(gum choose --header "$(status)" "${options[@]}" "$connect") || exit 130
+  case $choice in
+    "$setup") setup_host ;;
+    "$connect") import_config ;;
+    "$show") show_config ;;
+    "$verify") sudo "$helper" verify ;;
+    "$remove") disable ;;
+  esac
+}
+
+(( $# <= 1 )) || exit 2
+case ${1:-} in
+  "") wizard ;;
+  --status) status ;;
+  --verify) sudo "$helper" verify ;;
+  --client-config) client_config ;;
+  --import) import_config ;;
+  --disable) disable ;;
+  -h | --help)
+    echo "Usage: omarchy security remote unlock [--status|--verify|--client-config|--import|--disable]"
+    echo "Run without arguments to set up remote unlock. Verify checks managed inputs only."
+    ;;
+  *) exit 2 ;;
+esac

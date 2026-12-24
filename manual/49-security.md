@@ -57,6 +57,21 @@ If every key on a synced account already has local SSH restrictions, sync record
 
 GitHub removes keys that haven't been used with it for a year. A computer that only ever logs in to your other computers will drop off that way, and the next sync removes its access.
 
+## Remote drive unlock
+
+**Experimental.** If you reboot an encrypted computer while you're away, you can type its disk password from another computer. You still need the password on every boot. You can also use the keyboard at the machine.
+
+Use a trusted wired network. During startup the computer listens on SSH port 22 before its normal firewall or VPN starts. Keep this port off the public internet. For access from elsewhere, use a trusted SSH jump host that stays online. Someone who can read the boot partition can copy the boot server's identity, so stop if you suspect physical tampering.
+
+1. On the computer you'll connect **from**, find your Ed25519 public key, usually `~/.ssh/id_ed25519.pub`. The TPM's ECDSA key won't work for this. If you need a new key, use `ssh-keygen -t ed25519` and choose a passphrase. Keep the private key on this computer.
+2. On the computer you'll **unlock**, open _Setup > Security > SSH > Remote Unlock_ or run `omarchy security remote unlock`. Pick _Set up this computer_. Choose a wired adapter and enter either an address reserved on your DHCP server or a static address with its prefix. Paste the public key. Review the address and fingerprint before enabling.
+3. On the first computer, open the same menu and pick _Connect to another computer_. Paste the public connection record from the previous step. Leave the jump host blank for direct access. If you use a jump host, verify its SSH identity separately. Compare the fingerprint with the one shown on the computer you'll unlock before saving.
+4. **Test while you can still reach the keyboard.** Reboot the encrypted computer and use the command shown by the wizard, for example `ssh workstation-unlock`. Type the disk password. The session ends when the drive opens. The unlock alias should refuse the regular SSH server once startup finishes. Never bypass a host key warning.
+
+Return to the menu to show the record again, check the configuration or disable remote unlock. The client stores the boot identity in `~/.ssh/known_hosts_unlock`. Older snapshots can still start a server using an earlier key or access list. Use the local keyboard for those.
+
+This first version supports one Ed25519 client key and a drive that opens with the disk password alone. Disk Lock and Passwordless Login are unsupported. An existing manual TinySSH setup stays under your control.
+
 ## SSH agent
 
 On a computer with a TPM, Omarchy runs an SSH agent out of the box: the TPM agent, which holds this computer's key. Other keys you add with `ssh-add` go on to OpenSSH's own agent behind it, so one agent serves both, and you type a key's passphrase once per login.

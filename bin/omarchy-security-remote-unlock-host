@@ -1,0 +1,288 @@
+#!/bin/bash
+
+# omarchy:summary=Manage the local initramfs inputs for remote drive unlock
+# omarchy:hidden=true
+# omarchy:requires-sudo=true
+
+set -euo pipefail
+export LC_ALL=C
+umask 077
+
+hook=omarchy-unlock-network
+install_hook=/etc/initcpio/install/$hook
+runtime_hook=/etc/initcpio/hooks/$hook
+conf=/etc/mkinitcpio.conf.d/zz-omarchy-remote-unlock.conf
+keys=/etc/tinyssh/sshkeydir
+clients=/etc/tinyssh/root_key
+state=/var/lib/omarchy/remote-unlock
+files=("$install_hook" "$runtime_hook" "$clients" "$keys/.ed25519.sk" "$keys/ed25519.pk" "$conf")
+
+fail() {
+  echo "$*" >&2
+  exit 1
+}
+
+require_root() {
+  (( EUID == 0 )) || fail "Run the host operation with sudo."
+  export PATH=/usr/local/sbin:/usr/local/bin:/usr/bin
+  exec 9>/run/lock/omarchy-remote-unlock.lock
+  flock -n 9 || fail "Another remote unlock operation is running."
+}
+
+# mkinitcpio evaluates the baseline followed by drop-ins in version order.
+hooks() {
+  bash -c '
+    source /etc/mkinitcpio.conf || exit 1
+    while read -r file; do
+      source "$file" || exit 1
+    done < <(printf "%s\n" /etc/mkinitcpio.conf.d/*.conf | sort -V)
+    echo " ${HOOKS[*]} "
+  '
+}
+
+check_root() {
+  local source cmdline
+  cmdline=" $(</proc/cmdline) "
+  [[ $cmdline == *" cryptdevice="* && $cmdline != *" cryptkey="* && ! -e /crypto_keyfile.bin ]] ||
+    fail "Requires passphrase unlock with the BusyBox encrypt hook."
+  [[ $cmdline != *" ip="* && $cmdline != *" nfsaddrs="* ]] || fail "Boot networking is already configured."
+  [[ ! -e /var/lib/omarchy/tpm2 && ! -e /var/lib/omarchy/passwordless-login ]] ||
+    fail "Remote unlock does not yet support Disk Lock or Passwordless Login."
+  source=$(findmnt -no SOURCE /)
+  lsblk -nsro FSTYPE "${source%%[*}" | grep -Fx crypto_LUKS >/dev/null || fail "No encrypted root found."
+  case $(omarchy-boot-backend --managed) in
+    limine | systemd-boot) ;;
+    *) fail "Requires a single managed Limine or systemd-boot installation." ;;
+  esac
+}
+
+check_new() {
+  local path current hook_name
+  [[ ! -e $state && ! -L $state ]] || fail "Remote unlock is already configured."
+  for path in "${files[@]}" "$keys"; do
+    [[ ! -e $path && ! -L $path ]] || fail "Existing configuration at $path. Leaving it untouched."
+  done
+  # The upstream hook embeds everything under /etc/tinyssh.
+  [[ ! -L /etc/tinyssh ]] || fail "Unexpected TinySSH directory."
+  if [[ -d /etc/tinyssh && -n $(find /etc/tinyssh -mindepth 1 -print -quit) ]]; then
+    fail "TinySSH already has a configuration. Leaving it untouched."
+  fi
+  check_root
+  current=$(hooks)
+  local before=${current%% encrypt *} after=${current#* encrypt }
+  [[ $current == *" encrypt "* && " $before " == *" udev "* && " $after " == *" filesystems "* &&
+    " $after " != *" encrypt "* ]] || fail "Expected BusyBox udev, a single encrypt hook and filesystems in that order."
+  for hook_name in systemd sd-encrypt tinyssh net netconf dropbear encryptssh "$hook"; do
+    [[ $current != *" $hook_name "* ]] || fail "Incompatible hook $hook_name."
+  done
+}
+
+boot_key() {
+  local key type body
+  key=$(tinysshd-printkey "$keys")
+  read -r type body _ <<< "$key"
+  [[ $type == "ssh-ed25519" && $body =~ ^[A-Za-z0-9+/]{68}$ ]] || fail "Invalid boot host key."
+  ssh-keygen -lf /dev/stdin <<< "$type $body" >/dev/null
+  if [[ -f /etc/ssh/ssh_host_ed25519_key.pub ]] && grep -qF "$body" /etc/ssh/ssh_host_ed25519_key.pub; then
+    fail "Boot SSH and normal SSH share a key. Rotate both identities before exporting."
+  fi
+  echo "$type $body"
+}
+
+verify_inputs() {
+  [[ -f $state/inputs ]] || fail "No managed configuration."
+  sha256sum --check --status "$state/inputs" || fail "Remote unlock files changed or are missing."
+  check_root
+  local dependency
+  for dependency in netconf tinyssh encryptssh; do
+    [[ -s /usr/lib/initcpio/install/$dependency && -s /usr/lib/initcpio/hooks/$dependency ]] ||
+      fail "Missing mkinitcpio hook $dependency."
+  done
+  local current
+  current=$(hooks) || fail "Could not load the initramfs configuration."
+  [[ $current == *" $hook netconf tinyssh encryptssh "* ]] || fail "Remote unlock hooks are missing."
+  boot_key >/dev/null
+}
+
+write_hooks() {
+  local mac=$1 prefix=$2 mode=$3 driver=$4
+  cat > "$install_hook" <<EOF
+#!/bin/bash
+build() {
+  add_module '$driver'
+  add_runscript
+}
+EOF
+
+  # The runtime script is sourced by BusyBox after udev settles. Its ip and
+  # netconf_timeout variables carry through to the following netconf hook.
+  {
+    printf "unlock_mac='%s'\nunlock_prefix='%s'\nunlock_mode='%s'\n" "$mac" "$prefix" "$mode"
+    cat <<'EOF'
+run_hook() {
+  local nic address
+  ip=
+  netconf_timeout=10
+  for nic in /sys/class/net/*; do
+    read -r address < "$nic/address" || continue
+    if [ "$address" = "$unlock_mac" ]; then
+      ip="${unlock_prefix}:${nic##*/}:${unlock_mode}"
+      break
+    fi
+  done
+  # No matching adapter. Leave the local prompt and its cleanup alone.
+  if [ -z "$ip" ]; then
+    chmod -x /hooks/netconf /hooks/tinyssh
+  fi
+  unset unlock_mac unlock_prefix unlock_mode
+}
+EOF
+  } > "$runtime_hook"
+  chmod 755 "$runtime_hook" "$install_hook"
+
+  cat > "$conf" <<'EOF'
+# The packaged hook imports OpenSSH's key if the directory disappears,
+# and copies the entire TinySSH tree (including backups) into the image.
+if (( EUID == 0 )); then
+  if [[ ! -s /etc/tinyssh/sshkeydir/.ed25519.sk || ! -s /etc/tinyssh/sshkeydir/ed25519.pk || ! -s /etc/tinyssh/root_key ]]; then
+    echo "Missing dedicated remote unlock keys" >&2
+    return 1
+  fi
+  if [[ -L /etc/tinyssh || -n $(
+    find /etc/tinyssh -mindepth 1 -type l -print -quit -o \
+      ! -path /etc/tinyssh/sshkeydir ! -path /etc/tinyssh/root_key \
+      ! -path /etc/tinyssh/sshkeydir/.ed25519.sk ! -path /etc/tinyssh/sshkeydir/ed25519.pk -print -quit
+  ) ]]; then
+    echo "Unexpected files in /etc/tinyssh would be copied to the boot partition" >&2
+    return 1
+  fi
+fi
+
+_unlock_hooks=()
+_unlock_count=0
+for _unlock_hook in "${HOOKS[@]}"; do
+  case $_unlock_hook in
+    encrypt)
+      _unlock_hooks+=(omarchy-unlock-network netconf tinyssh encryptssh)
+      ((_unlock_count += 1))
+      ;;
+    systemd | sd-encrypt | netconf | tinyssh | dropbear | encryptssh)
+      echo "Incompatible remote unlock hook $_unlock_hook" >&2
+      return 1
+      ;;
+    *) _unlock_hooks+=("$_unlock_hook") ;;
+  esac
+done
+if (( _unlock_count != 1 )); then
+  echo "Expected one encrypt hook for remote unlock" >&2
+  return 1
+fi
+HOOKS=("${_unlock_hooks[@]}")
+unset _unlock_hooks _unlock_hook _unlock_count
+EOF
+  chmod 644 "$conf"
+}
+
+# A failed rebuild can already have published an image for another kernel.
+# Put back the inputs and rebuild again before reporting the original error.
+rollback() {
+  trap - EXIT
+  echo "Restoring the previous boot configuration..." >&2
+  if [[ $action == "enable" ]]; then
+    rm -f -- "${files[@]}"
+    rmdir "$keys" 2>/dev/null || true
+    rm -f "$state/inputs" "$state/address"
+    rmdir "$state"
+  elif [[ -f $state/disabled ]]; then
+    mv "$state/disabled" "$conf"
+  fi
+  if ! omarchy-boot-rebuild; then
+    echo "Recovery failed. Do not reboot until the boot images have been repaired." >&2
+  fi
+  exit 1
+}
+
+enable() {
+  local dev=$1 address=$2 gateway=$3 key=$4 mac mode prefix driver
+  [[ $dev =~ ^[a-zA-Z0-9_.-]+$ && -e /sys/class/net/$dev/device && ! -d /sys/class/net/$dev/wireless &&
+     $(<"/sys/class/net/$dev/type") == "1" && $(<"/sys/class/net/$dev/addr_assign_type") == "0" ]] ||
+    fail "Select a wired adapter with a permanent MAC address."
+  mac=$(<"/sys/class/net/$dev/address")
+  [[ $mac =~ ^([a-f0-9]{2}:){5}[a-f0-9]{2}$ ]] || fail "Invalid adapter address."
+  driver=$(readlink -e "/sys/class/net/$dev/device/driver/module") || fail "Expected a loadable network driver."
+  driver=${driver##*/}
+  [[ $driver =~ ^[a-zA-Z0-9_-]+$ ]] || fail "Unexpected network driver name."
+  [[ $key =~ ^"ssh-ed25519 "[A-Za-z0-9+/]{68}$ ]] &&
+    ssh-keygen -lf /dev/stdin <<< "$key" >/dev/null || fail "Expected an Ed25519 public key."
+
+  # A bare address is the expected DHCP reservation, CIDR selects static.
+  prefix=$(python3 -I - "$address" "$gateway" <<'PY'
+import ipaddress, sys
+value, gateway = sys.argv[1:]
+try:
+  interface = ipaddress.IPv4Interface(value)
+  ip, network = interface.ip, interface.network
+  if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_reserved:
+    raise ValueError
+  if '/' in value:
+    if network.prefixlen not in range(1, 31) or ip in (network.network_address, network.broadcast_address):
+      raise ValueError
+    if gateway and (ipaddress.IPv4Address(gateway) not in network or
+                    gateway in map(str, (ip, network.network_address, network.broadcast_address))):
+      raise ValueError
+    print(f'{ip}::{gateway}:{network.netmask}:')
+  elif not gateway:
+    print('::::')
+  else:
+    raise ValueError
+except ValueError:
+  sys.exit('Check the IPv4 address, prefix length and gateway.')
+PY
+  )
+  if [[ $address == */* ]]; then
+    mode=none
+  else
+    mode=dhcp
+  fi
+
+  check_new
+  omarchy-pkg-add mkinitcpio-netconf mkinitcpio-tinyssh mkinitcpio-utils
+  check_new
+  mkdir -p -m 755 /etc/initcpio/{install,hooks} /etc/mkinitcpio.conf.d /etc/tinyssh /var/lib/omarchy
+  mkdir -m 755 "$state"
+  trap rollback EXIT
+  tinysshd-makekey "$keys"
+  chmod 755 "$keys"
+  chmod 644 "$keys/ed25519.pk"
+  printf '%s\n' "$key" > "$clients"
+  printf '%s\n' "${address%/*}" > "$state/address"
+  chmod 644 "$state/address"
+  write_hooks "$mac" "$prefix" "$mode" "$driver"
+  sha256sum "${files[@]}" "$state/address" > "$state/inputs"
+  verify_inputs
+  omarchy-boot-rebuild
+  trap - EXIT
+  echo "Boot images rebuilt. Test with local console access before relying on remote unlock."
+}
+
+disable() {
+  [[ -f $state/inputs ]] || fail "No managed configuration to disable."
+  sha256sum --check --status "$state/inputs" || fail "Files changed. Check the configuration before removing it."
+  trap rollback EXIT
+  mv "$conf" "$state/disabled"
+  omarchy-boot-rebuild
+  trap - EXIT
+  rm -f "$state/disabled" "$state/inputs" "$state/address" "$install_hook" "$runtime_hook" "$clients" "$keys/ed25519.pk" "$keys/.ed25519.sk"
+  rmdir "$keys" "$state"
+  echo "Remote unlock disabled. Older snapshots may retain their own keys."
+}
+
+action=${1:-}
+case $action in
+  enable) require_root; (( $# == 5 )) || exit 2; enable "$2" "$3" "$4" "$5" ;;
+  disable) require_root; disable ;;
+  check) require_root; check_new ;;
+  verify) require_root; verify_inputs; echo "Managed boot inputs verified. A test reboot is still required." ;;
+  key) boot_key ;;
+  *) exit 2 ;;
+esac

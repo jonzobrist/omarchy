@@ -732,6 +732,10 @@
     "label": "Allow SSH Logins",
     "description": "Let other computers log in to this one over SSH with an authorized key"
   },
+  "setup.security.ssh.remote-unlock": {
+    "label": "Remote Unlock",
+    "description": "Unlock an encrypted computer over SSH while it boots"
+  },
   "setup.security.ssh.stop-logins": {
     "label": "Stop SSH Logins",
     "description": "Turn off the SSH server and close its port"
