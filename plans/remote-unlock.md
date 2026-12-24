@@ -1,0 +1,36 @@
+# Remote drive unlock over SSH
+
+## Goal
+
+A machine with an encrypted root can come back from a power cut while its owner is away. From another computer, run `ssh workstation-unlock` over a trusted network, type the disk passphrase and reconnect normally once boot completes. Keep local keyboard unlock available. No passphrase, disk key, VPN credential or client private key is stored for this feature.
+
+Build one command for desktop and headless use. The desktop entry lives under Setup > Security > SSH. Leave the base install, normal SSH server, firewall and login policy alone. Additional data drives after boot are a separate problem.
+
+## Prior work
+
+[Discussion #18774](https://github.com/omacom/omarchy/discussions/18774) proposes SSH in the BusyBox initramfs. [PR #20638](https://github.com/omacom/omarchy/pull/20638) taught the splash to notice a volume another agent opened. Coordinate with the [Server proposal](https://github.com/omacom/omarchy/pull/17279) before adding installer integration. Its experimental command uses Dropbear. Compare its client key support and boot identity handling against TinySSH before settling on a single backend.
+
+A working wired Limine installation exposed two pitfalls. An adapter called eno1 after boot was eth0 at the prompt. Also, the packaged TinySSH hook imports the ordinary OpenSSH host key if its own directory is missing. A separate alias alone cannot protect that private key.
+
+## Delivery
+
+1. Ship the shared wizard and CLI on a feature branch. Detect hand-built configurations without adopting them. Support a passphrase-unlocked LUKS root with the BusyBox encrypt hook, a wired adapter, reserved DHCP or static IPv4, and one explicitly enrolled Ed25519 client. Show status, export client settings, verify inputs and disable. Keep the first version experimental pending encrypted reboot tests.
+2. Exercise both boot loaders on disposable encrypted guests. Test on physical hardware with local recovery available. Record the results and screenshots for a focused core PR. Avoid publishing addresses, real keys or passphrase input.
+3. Add key management, network changes and explicit rotation with verified replacement pins. Offer guided adoption of manual setups only after comparing their effective hooks, keys and boot entries. Coordinate with Disk Lock before supporting TPM-backed roots. Evaluate Wi-Fi separately because it would put additional credentials in early boot.
+4. Reuse the command in Server provisioning once the boot path is proven. Keep the installer independent of the desktop menu and give administrators a way to capture the public client record before reboot.
+
+## Design constraints
+
+- Install `mkinitcpio-netconf`, `mkinitcpio-tinyssh` and `mkinitcpio-utils` on demand. Replace only the single encrypt hook. Preserve splash, resume and snapshot hooks. Reject conflicting network hooks, key files and unsupported encryption paths before changing boot inputs.
+- Match the wired interface by MAC in early userspace. Feed the resolved name and a bounded timeout directly to netconf in the image. This keeps boot networking out of the running system's kernel command line. Use `omarchy-boot-rebuild` for managed images. If kernel arguments become necessary, own a named `omarchy-boot-cmdline` group.
+- Generate a persistent, dedicated boot identity before building. Fail the build if the key disappears. The boot key is on an unencrypted partition. Pinning helps authenticate the server over the network but cannot detect a thief who copied that key. Secure Boot authenticates signed images without keeping their contents secret.
+- Display the fingerprint locally. Transfer only the alias, address and public host key over a trusted channel. Validate every field and render SSH directives locally. Refuse to silently replace pins or existing client aliases. A jump host is an optional client setting and must have its own trusted identity.
+- Never assume the runtime firewall or VPN is present during boot. Restrict access upstream. Never grant a shell or forward a client agent. Old boot images can retain previous keys and access lists. Disabling the current configuration cannot revoke those copies.
+- Restore previous inputs and rebuild on failure. If recovery fails, tell the user to stay booted and repair the images. Distinguish configuration checks from a successful connection and reboot.
+
+## Release checks
+
+- Exercise validation, cancellation, missing keys, duplicate setup, failure during rebuild and removal with isolated fixtures. Parse generated client settings with OpenSSH and check host key separation.
+- Inspect each generated initramfs for the selected NIC driver and firmware, the restricted unlock shell, the expected public authorization and dedicated identity. Verify the normal SSH private key is absent. Check signed images and boot entries.
+- Boot encrypted Limine and systemd-boot guests with a static address and reserved DHCP. Exercise a wrong passphrase, reconnect, local and remote unlock, an unplugged cable, missing DHCP, changed interface order, and refusal of the running server by the unlock alias. Confirm the listener goes away.
+- Repeat after a kernel update, a snapshot boot and disable. Verify boot key stability and test the recovery path from the console. Do not advertise support for combinations lacking evidence.
