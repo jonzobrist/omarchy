@@ -58,7 +58,7 @@ The clients also exercised a rejected Ed25519 key, a wrong disk passphrase, retr
 
 **Session cleanup.** With mkinitcpio-tinyssh 0.0.5-2, leave an authenticated SSH prompt waiting and unlock locally. The packaged hook tries to unmount a busy devpts and stops only the listener. The managed runtime hook now binds only the expected address, stops the listener, closes remaining TinySSH sessions and then unmounts devpts. The graphical keyboard test on Limine closed three waiting sessions. The focused shell test exercises an open connection in private network and PID namespaces.
 
-## Full Omarchy installation, 2026-12-24
+## Full Omarchy installation with systemd-boot, 2026-12-24
 
 Used a disposable overlay on the checksum-verified Omarchy 4.6.2 x86 desktop image from the project's CI workflow. Bootstrapped with the published kernel and initrd, enrolled a temporary LUKS passphrase and disabled Passwordless Login. All unlock tests then booted from the guest's EFI partition through OVMF and systemd-boot 262.2. The branch commands and English catalog were staged in the VM. The actual package helper installed the signed Arch dependencies from the guest's local cache, and Omarchy rebuilt and published its own boot images.
 
@@ -73,4 +73,24 @@ Used a disposable overlay on the checksum-verified Omarchy 4.6.2 x86 desktop ima
 | Disable and reboot | The active image contained the local encrypt hook and no TinySSH keys or restricted shell. Only local unlock was available. |
 | Re-enable through the terminal wizard with DHCP | The new pin authenticated the boot server, SSH returned 0 and the desktop started with no failed system units. |
 
-After unlock, the guest mounted its Btrfs root through LUKS2. Only OpenSSH listened on port 22 and the boot alias rejected its identity. Still to test are a full Limine installation, Secure Boot, physical Ethernet and a real jump host.
+After unlock, the guest mounted its Btrfs root through LUKS2. Only OpenSSH listened on port 22 and the boot alias rejected its identity.
+
+## Full Omarchy installation with Limine, 2026-12-24
+
+Used a fresh overlay on the same Omarchy 4.6.2 x86 desktop image. It ships with systemd-boot, so the test replaced it with `omarchy-boot`, Limine 12.11.3, `limine-mkinitcpio-hook` 1.41.0 and `limine-snapper-sync` 1.33.1 in the guest. This exercised an installed desktop without running the ISO installer. After `omarchy-boot-rebuild`, OVMF started Limine from the guest's EFI partition for every test. Keyboard unlock worked at the graphical prompt before enabling remote unlock.
+
+| Test | Observed result |
+| --- | --- |
+| Set up reserved DHCP through the terminal wizard | The active image matched the hash in the Limine entry and contained the dedicated boot key and authorized client. It contained neither the OpenSSH host key nor the passwordless disk key. |
+| Connect with an unauthorized key, then try three wrong passphrases with the enrolled key | The unauthorized key reached no prompt. The three failures returned SSH status 2 and left the disk locked. |
+| Reconnect and enter a wrong passphrase followed by the right one | SSH returned 0. Hyprland started and the boot alias rejected the running OpenSSH server. |
+| Take a Snapper snapshot and upgrade linux-omarchy from 7.3.10-5 to 7.3.10-6 with pacman | The rebuilt image accepted the original pin. SSH returned 0 and the desktop ran the new kernel. |
+| Disable remote unlock and boot the default entry | The rebuilt image contained the local encrypt hook and no TinySSH keys or restricted shell. Boot SSH was unreachable and keyboard unlock worked. |
+| Select the pre-upgrade snapshot in Limine after disabling | The old pin and client key still worked. The disk passphrase was still required. SSH returned 0 and Hyprland started on the old kernel with the snapshot mounted under a writable overlay. |
+| Re-enable on the default entry with static IPv4 | The old pin failed before the passphrase prompt. The new pin worked, SSH returned 0 and the desktop started. |
+| Unlock at the keyboard with an SSH command waiting | SSH showed only the passphrase prompt and disconnected with status 255. Only OpenSSH listened on port 22 after boot. |
+| Disconnect the virtual Ethernet link at the Limine menu | Boot SSH timed out. Keyboard unlock reached Hyprland before the link was restored. |
+
+**Snapshot caveat.** Both the remotely unlocked snapshot and a second snapshot taken and booted with remote unlock disabled reached the desktop with a failed `systemd-remount-fs.service`. OverlayFS rejected reconfiguration of the root mount. The default entry booted without failed units. Neither snapshot was restored.
+
+Still to test are Secure Boot on systemd-boot, physical Ethernet and a real jump host.
