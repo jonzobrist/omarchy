@@ -68,6 +68,8 @@ Use a trusted wired network. During startup the computer listens on SSH port 22 
 3. On the first computer, open the same menu and pick _Connect to another computer_. Paste the public connection record from the previous step. Leave the jump host blank for direct access. If you use a jump host, verify its SSH identity separately. Compare the fingerprint with the one shown on the computer you'll unlock before saving.
 4. **Test while you can still reach the keyboard.** Reboot the encrypted computer and use the command shown by the wizard, for example `ssh workstation-unlock`. Type the disk password. The session ends when the drive opens. The unlock alias should refuse the regular SSH server once startup finishes. Never bypass a host key warning.
 
+If the wired adapter is missing or DHCP gives it a different address, use the local keyboard. Unlocking locally closes any waiting SSH sessions.
+
 Return to the menu to show the record again, check the configuration or disable remote unlock. The client stores the boot identity in `~/.ssh/known_hosts_unlock`. Older snapshots can still start a server using an earlier key or access list. Use the local keyboard for those.
 
 This first version supports one Ed25519 client key and a drive that opens with the disk password alone. Disk Lock and Passwordless Login are unsupported. An existing manual TinySSH setup stays under your control.

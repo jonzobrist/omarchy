@@ -78,7 +78,8 @@ fi
 touch /run/rebuilt
 EOF
 chmod +x "$tmp/shims/"*
-bwrap --ro-bind / / --unshare-user --uid 0 --gid 0 --dev /dev --proc /proc \
+bwrap --ro-bind / / --unshare-user --uid 0 --gid 0 --unshare-pid --unshare-net --dev /dev --proc /proc \
+  --cap-add CAP_NET_ADMIN --cap-add CAP_NET_BIND_SERVICE --cap-add CAP_SYS_ADMIN \
   --bind "$tmp/net" /sys/class/net --ro-bind "$tmp/cmdline" /proc/cmdline \
   --ro-bind "$tmp/shims" /usr/local/bin --tmpfs /run --tmpfs /var/lib \
   --tmpfs /etc --ro-bind /etc/passwd /etc/passwd --ro-bind /etc/group /etc/group \
@@ -97,6 +98,32 @@ mv /sys/class/net/eno1 /sys/class/net/eth0
 source /etc/initcpio/hooks/omarchy-unlock-network
 run_hook
 [[ $ip == ":::::eth0:dhcp" && -n $netconf_timeout ]]
+
+# The private network and PID namespaces keep both the listener and
+# killall inside this test. Leave a connection open as local unlock wins.
+(
+  source /etc/initcpio/hooks/tinyssh
+  export PATH=/run:$PATH
+  ln -s /usr/lib/initcpio/busybox /run/tcpsvd
+  unlock_nic=lo
+  ip link set lo up
+  run_hook
+  [[ ! -v unlock_listener ]]
+  ip addr add 192.0.2.5/24 dev lo
+  run_hook
+  for attempt in {1..50}; do
+    if { exec 8<>/dev/tcp/192.0.2.5/22; } 2>/dev/null; then break; fi
+    sleep 0.02
+  done
+  read -r -t 2 banner <&8
+  [[ $banner == SSH-* ]]
+  run_cleanuphook || exit 1
+  status=0
+  read -r -t 2 reply <&8 || status=$?
+  (( status == 1 )) # EOF, not a timeout
+  if kill -0 "$unlock_listener" 2>/dev/null; then exit 1; fi
+)
+
 before=$("$host" key)
 touch /etc/tinyssh/backup
 if "$host" verify; then exit 1; fi
@@ -110,5 +137,14 @@ if bash -c 'source /etc/mkinitcpio.conf; source /etc/mkinitcpio.conf.d/zz-omarch
 mv /etc/retired /etc/tinyssh/sshkeydir
 "$host" disable
 "$host" check
+
+# A pre-cleanup installation has no claim on a local TinySSH hook.
+mv /sys/class/net/eth0 /sys/class/net/eno1
+"${enable[@]}"
+sed -i '\|  /etc/initcpio/hooks/tinyssh$|d' /var/lib/omarchy/remote-unlock/inputs
+echo local > /etc/initcpio/hooks/tinyssh
+if "$host" verify; then exit 1; fi
+"$host" disable
+[[ $(</etc/initcpio/hooks/tinyssh) == "local" ]]
 EOF
-pass "remote unlock follows the boot NIC name, rolls back failed rebuilds and rejects a missing boot key"
+pass "remote unlock follows the boot NIC, closes active sessions and restores managed files safely"

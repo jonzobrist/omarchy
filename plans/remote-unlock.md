@@ -14,7 +14,7 @@ A working wired Limine installation exposed two pitfalls. An adapter called eno1
 
 ## Delivery
 
-1. Ship the shared wizard and CLI on a feature branch. Detect hand-built configurations without adopting them. Support a passphrase-unlocked LUKS root with the BusyBox encrypt hook, a wired adapter, reserved DHCP or static IPv4, and one explicitly enrolled Ed25519 client. Show status, export client settings, verify inputs and disable. Keep the first version experimental pending encrypted reboot tests.
+1. Ship the shared wizard and CLI on a feature branch. Detect hand-built configurations without adopting them. Support a passphrase-unlocked LUKS root with the BusyBox encrypt hook, a wired adapter, reserved DHCP or static IPv4, and one explicitly enrolled Ed25519 client. Show status, export client settings, verify inputs and disable. Keep the first version experimental pending full installation and hardware tests.
 2. Exercise both boot loaders on disposable encrypted guests. Test on physical hardware with local recovery available. Record the results and screenshots for a focused core PR. Avoid publishing addresses, real keys or passphrase input.
 3. Add key management, network changes and explicit rotation with verified replacement pins. Offer guided adoption of manual setups only after comparing their effective hooks, keys and boot entries. Coordinate with Disk Lock before supporting TPM-backed roots. Evaluate Wi-Fi separately because it would put additional credentials in early boot.
 4. Reuse the command in Server provisioning once the boot path is proven. Keep the installer independent of the desktop menu and give administrators a way to capture the public client record before reboot.
@@ -34,3 +34,28 @@ A working wired Limine installation exposed two pitfalls. An adapter called eno1
 - Inspect each generated initramfs for the selected NIC driver and firmware, the restricted unlock shell, the expected public authorization and dedicated identity. Verify the normal SSH private key is absent. Check signed images and boot entries.
 - Boot encrypted Limine and systemd-boot guests with a static address and reserved DHCP. Exercise a wrong passphrase, reconnect, local and remote unlock, an unplugged cable, missing DHCP, changed interface order, and refusal of the running server by the unlock alias. Confirm the listener goes away.
 - Repeat after a kernel update, a snapshot boot and disable. Verify boot key stability and test the recovery path from the console. Do not advertise support for combinations lacking evidence.
+
+## Encrypted VM results, 2026-12-24
+
+Tested x86 QEMU/KVM guests with OVMF, Limine 12.11.3 and systemd-boot 262.2. Each boot used a disposable copy of a real LUKS2 disk with a Btrfs root and a read-only snapshot. The minimal guest init checked the root mount, the LUKS2 mapping and the absence of boot SSH processes and port 22 listeners before starting OpenSSH with a different key. A closed SSH connection alone does not establish that the guest booted.
+
+The host command ran in a mount namespace with simulated device discovery, package installation and boot image publication. The build used real mkinitcpio hooks, the repository's splash and snapshot scripts, and a VM graphics driver in place of host GPU detection. The test booted unsigned UKIs from disposable EFI partitions. OpenSSH used the imported client record with the destination redirected to a loopback-only QEMU port.
+
+| Check | Limine | systemd-boot |
+| --- | --- | --- |
+| Remote unlock over static IPv4 and DHCP with the expected lease | Passed | Passed |
+| Selected adapter moved from the first to the second NIC | Passed | Passed |
+| Console fallback without DHCP or with an unexpected lease | Passed | Passed |
+| Graphical unlock by keyboard and over SSH | Passed | Passed |
+| An SSH command request reaches only the passphrase prompt | Passed | Passed |
+| Local unlock while an SSH prompt was open | Passed after fix | Passed after fix |
+| Unlock alias rejects the running OpenSSH server | Passed | Passed |
+| Same pin after rebuilding and booting a second kernel | Passed | Passed |
+| Remote unlock of a read-only snapshot with a writable overlay | Passed | Passed |
+| Local unlock after disabling, with no boot SSH key or listener | Passed | Passed |
+
+The clients also exercised a rejected Ed25519 key, a wrong disk passphrase, retry in the same session and reconnect. Removing the NIC or bringing the virtual link down still allowed console unlock. The kernels were linux-omarchy 7.3.10-6 and linux-lts 6.18.66-1.
+
+**Session cleanup.** With mkinitcpio-tinyssh 0.0.5-2, leave an authenticated SSH prompt waiting and unlock locally. The packaged hook tries to unmount a busy devpts and stops only the listener. The managed runtime hook now binds only the expected address, stops the listener, closes remaining TinySSH sessions and then unmounts devpts. The graphical keyboard test on Limine closed three waiting sessions. The focused shell test exercises an open connection in private network and PID namespaces.
+
+**Remaining checks.** With the console prompt, mkinitcpio-utils 0.0.6-1 sometimes returned SSH status 1 after a successful unlock. Its restricted shell ends with a command to stop Plymouth, which may already be gone. Verify startup independently before using exit status for automation. Still to test are package-driven installation and kernel updates on a full Omarchy system, Secure Boot, physical Ethernet and recovery through a real jump host.

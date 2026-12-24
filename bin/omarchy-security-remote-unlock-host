@@ -11,11 +11,12 @@ umask 077
 hook=omarchy-unlock-network
 install_hook=/etc/initcpio/install/$hook
 runtime_hook=/etc/initcpio/hooks/$hook
+ssh_hook=/etc/initcpio/hooks/tinyssh
 conf=/etc/mkinitcpio.conf.d/zz-omarchy-remote-unlock.conf
 keys=/etc/tinyssh/sshkeydir
 clients=/etc/tinyssh/root_key
 state=/var/lib/omarchy/remote-unlock
-files=("$install_hook" "$runtime_hook" "$clients" "$keys/.ed25519.sk" "$keys/ed25519.pk" "$conf")
+files=("$install_hook" "$runtime_hook" "$ssh_hook" "$clients" "$keys/.ed25519.sk" "$keys/ed25519.pk" "$conf")
 
 fail() {
   echo "$*" >&2
@@ -92,6 +93,7 @@ boot_key() {
 verify_inputs() {
   [[ -f $state/inputs ]] || fail "No managed configuration."
   sha256sum --check --status "$state/inputs" || fail "Remote unlock files changed or are missing."
+  grep -Fq "  $ssh_hook" "$state/inputs" || fail "Disable and set up remote unlock again to install session cleanup."
   check_root
   local dependency
   for dependency in netconf tinyssh encryptssh; do
@@ -105,7 +107,7 @@ verify_inputs() {
 }
 
 write_hooks() {
-  local mac=$1 prefix=$2 mode=$3 driver=$4
+  local mac=$1 prefix=$2 mode=$3 driver=$4 address=$5
   cat > "$install_hook" <<EOF
 #!/bin/bash
 build() {
@@ -133,17 +135,48 @@ run_hook() {
   # No matching adapter. Leave the local prompt and its cleanup alone.
   if [ -z "$ip" ]; then
     chmod -x /hooks/netconf /hooks/tinyssh
+  else
+    unlock_nic=${nic##*/}
   fi
   unset unlock_mac unlock_prefix unlock_mode
 }
 EOF
   } > "$runtime_hook"
-  chmod 755 "$runtime_hook" "$install_hook"
+
+  # Keep the package's install hook. Its runtime hook unmounts devpts
+  # before stopping the listener and leaves connected sessions running.
+  {
+    printf "unlock_address='%s'\n" "$address"
+    cat <<'EOF'
+run_hook() {
+  unset unlock_listener
+  ip -4 -o addr show dev "$unlock_nic" | grep -Fq " inet $unlock_address/" || return 0
+  mkdir -p /dev/pts
+  mount -t devpts devpts /dev/pts || return 0
+  echo "Starting tinyssh"
+  tcpsvd "$unlock_address" 22 /usr/sbin/tinysshd -v /etc/tinyssh/sshkeydir &
+  unlock_listener=$!
+}
+
+run_cleanuphook() {
+  [ -n "$unlock_listener" ] || return 0
+  kill "$unlock_listener" 2>/dev/null
+  wait "$unlock_listener" 2>/dev/null
+  killall -q tinysshd
+  umount /dev/pts
+}
+EOF
+  } > "$ssh_hook"
+  chmod 755 "$runtime_hook" "$install_hook" "$ssh_hook"
 
   cat > "$conf" <<'EOF'
 # The packaged hook imports OpenSSH's key if the directory disappears,
 # and copies the entire TinySSH tree (including backups) into the image.
 if (( EUID == 0 )); then
+  if [[ ! -x /etc/initcpio/hooks/tinyssh ]]; then
+    echo "Missing remote unlock session cleanup hook" >&2
+    return 1
+  fi
   if [[ ! -s /etc/tinyssh/sshkeydir/.ed25519.sk || ! -s /etc/tinyssh/sshkeydir/ed25519.pk || ! -s /etc/tinyssh/root_key ]]; then
     echo "Missing dedicated remote unlock keys" >&2
     return 1
@@ -257,7 +290,7 @@ PY
   printf '%s\n' "$key" > "$clients"
   printf '%s\n' "${address%/*}" > "$state/address"
   chmod 644 "$state/address"
-  write_hooks "$mac" "$prefix" "$mode" "$driver"
+  write_hooks "$mac" "$prefix" "$mode" "$driver" "${address%/*}"
   sha256sum "${files[@]}" "$state/address" > "$state/inputs"
   verify_inputs
   omarchy-boot-rebuild
@@ -272,6 +305,10 @@ disable() {
   mv "$conf" "$state/disabled"
   omarchy-boot-rebuild
   trap - EXIT
+  # Earlier installations did not own the TinySSH runtime hook.
+  if grep -Fq "  $ssh_hook" "$state/inputs"; then
+    rm -f "$ssh_hook"
+  fi
   rm -f "$state/disabled" "$state/inputs" "$state/address" "$install_hook" "$runtime_hook" "$clients" "$keys/ed25519.pk" "$keys/.ed25519.sk"
   rmdir "$keys" "$state"
   echo "Remote unlock disabled. Older snapshots may retain their own keys."
