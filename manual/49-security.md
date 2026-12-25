@@ -70,7 +70,9 @@ Use a trusted wired network. During startup the computer listens on SSH port 22 
 
 If the wired adapter is missing or DHCP gives it a different address, use the local keyboard. Unlocking locally closes any waiting SSH sessions.
 
-Return to the menu to show the record again, check the configuration or disable remote unlock. The client stores the boot identity in `~/.ssh/known_hosts_unlock`. Older snapshots can still start a server using an earlier key or access list. Use the local keyboard for those.
+Return to the menu to show the record again, check the configuration or disable remote unlock. The client stores the boot identity in `~/.ssh/known_hosts_unlock`.
+
+**Disabling remote unlock changes the default boot entry.** Older snapshots and _Omarchy (previous)_ can still start the boot server and accept the old SSH key. They still require the disk password. Use the local keyboard for these entries.
 
 This first version supports one Ed25519 client key and a drive that opens with the disk password alone. Disk Lock and Passwordless Login are unsupported. An existing manual TinySSH setup stays under your control.
 

@@ -340,7 +340,7 @@ disable() {
   done
   rm -f "$state/disabled" "$state/inputs" "$state/address" "$install_hook" "$runtime_hook" "$clients" "$keys/ed25519.pk" "$keys/.ed25519.sk"
   rmdir "$keys" "$state"
-  echo "Remote unlock disabled. Older snapshots may retain their own keys."
+  echo "Remote unlock disabled for the default boot entry. Previous boot entries and snapshots may still accept the old SSH key."
 }
 
 action=${1:-}
