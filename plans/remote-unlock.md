@@ -93,4 +93,25 @@ Used a fresh overlay on the same Omarchy 4.6.2 x86 desktop image. It ships with 
 
 **Snapshot caveat.** Both the remotely unlocked snapshot and a second snapshot taken and booted with remote unlock disabled reached the desktop with a failed `systemd-remount-fs.service`. OverlayFS rejected reconfiguration of the root mount. The default entry booted without failed units. Neither snapshot was restored.
 
-Still to test are Secure Boot on systemd-boot, physical Ethernet and a real jump host.
+## Secure Boot with systemd-boot, 2026-12-24
+
+Used the checksum-verified Omarchy 4.6.3 x86 desktop image in a disposable QEMU/KVM guest with OVMF, a private firmware variable store, a virtual TPM 2.0 and an emulated IOMMU. The guest used a LUKS2 passphrase with Passwordless Login disabled. Staged the branch commands and English catalog, installed the previous signed linux-omarchy 7.3.10-5 to allow an upgrade test and enabled Secure Boot with `omarchy-boot-secure enable --yes` in Setup Mode.
+
+**Enforcement.** Set the unsigned systemd-boot binary as the one-time firmware boot target. OVMF rejected it with access denied and started Omarchy's signed systemd-boot 262.2. Keyboard unlock reached Hyprland. All 14 checks in `omarchy-boot-secure status` passed, including `SecureBoot=1`, `SetupMode=0`, kernel integrity lockdown, TPM 2.0 and all six DMA groups.
+
+**Image checks.** The Type 1 entry uses a signed kernel and a separate initramfs. Ran `omarchy-boot-sync verify`, compared the active initramfs byte for byte with its boot store copy and extracted it to check the dedicated TinySSH identity, authorized key and restricted shell. The normal OpenSSH private key and passwordless disk key were absent. This comparison checks what Omarchy published. The firmware signature does not cover the separate initramfs.
+
+| Test | Observed result |
+| --- | --- |
+| Reserved DHCP, unauthorized key, then three wrong passphrases with the authorized key | SSH rejected the unauthorized key before the prompt. The three failures returned status 2. |
+| Reconnect, enter a wrong passphrase and retry successfully | SSH returned 0. The desktop started, all 14 checks passed and the boot alias rejected the running OpenSSH server. |
+| Take a Snapper snapshot and upgrade to linux-omarchy 7.3.10-6 through pacman | The client record stayed identical. The new kernel booted with the original pin, SSH returned 0 and all 14 checks passed. |
+| Unlock locally with a remote command waiting at the SSH prompt | SSH disconnected with status 255. Only OpenSSH listened on port 22 after boot. |
+| Disable remote unlock and boot the default entry | The active initramfs had the local encrypt hook and no TinySSH keys or restricted shell. Boot SSH timed out. Keyboard unlock reached the desktop. |
+| Boot Omarchy (previous) after disabling | The old pin and client key still worked with the disk passphrase. The guest booted 7.3.10-6 on the live root with remote unlock disabled in its settings. |
+| Boot the pre-upgrade snapshot after disabling | The original pin still worked with the disk passphrase. The guest booted 7.3.10-5 on the snapshot overlay. |
+| Re-enable with static IPv4 on the default entry | The old pin failed before the prompt. The new pin worked, SSH returned 0 and all 14 checks passed. |
+
+Both retained entries passed all 14 Secure Boot checks and reached Hyprland. Only the snapshot showed the same `systemd-remount-fs.service` failure seen on Limine. Disabling the default entry does not revoke access to either retained image.
+
+Still to test are physical Ethernet and a real jump host.
